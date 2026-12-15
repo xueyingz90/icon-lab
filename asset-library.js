@@ -422,6 +422,15 @@ function openAISettings(){
 }
 window.addEventListener('hashchange',openAISettings);
 
+// Shared preview links select a tool once. Never overwrite artwork or auto-play on arrival.
+function openMotionLink(){
+  const hash=window.location.hash;
+  if(hash!=='#morph'&&hash!=='#state')return;
+  document.querySelector('[data-mode="'+hash.slice(1)+'"]').click();
+  window.history.replaceState(null,'',window.location.pathname+window.location.search);
+}
+window.addEventListener('hashchange',openMotionLink);
+
 $('catalog-connection').addEventListener('close',()=>{
   if(window.location.hash==='#account-settings') window.history.replaceState(null,'',window.location.pathname+window.location.search);
 });
@@ -434,6 +443,6 @@ async function init() {
   await standards.load();
   if(model.client?.session) {try{await connectAccount();}catch(e){model.mode='cloud';model.assets=[];render();showError(Error('云端暂时不可用：'+e.message+'。可退出登录使用本地试用。'));}}
   render(); if(localStorage.getItem('iconlab.lastView')!=='workbench')showCatalog();
-  openAccountSettings();openAISettings();
+  openAccountSettings();openAISettings();openMotionLink();
 }
 init().catch(showError);
