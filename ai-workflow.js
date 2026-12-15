@@ -1,8 +1,8 @@
-import {initPersonalQoderUI} from './personal-qoder-ui.js?v=20261109-usability-2';
+import {initPersonalQoderUI} from './personal-qoder-ui.js?v=20261215-compact-1';
 import {CloudClient} from './cloud-client.js';
 import {cloudConfig} from './cloud-config.js';
 import {cleanSVG} from './catalog-core.js';
-import {normalizeSpec,validateGeneratedIcons,normalizeCanvas,canvasDimensions} from './ai-core.js?v=20261109-usability-2';
+import {normalizeSpec,validateGeneratedIcons,normalizeCanvas,canvasDimensions} from './ai-core.js?v=20261215-compact-1';
 
 const $ = id => document.getElementById(id);
 const loopback = () => ['127.0.0.1','localhost','[::1]'].includes(window.location.hostname);
@@ -40,7 +40,7 @@ export async function requestAI(body, {transport,fetcher=globalThis.fetch.bind(g
     let config=cloudConfig;
     try {const saved=JSON.parse(localStorage.getItem('iconlab.cloud.config.v1'));if(saved)config=saved;} catch {throw Error('云端连接配置损坏，请重新设置。');}
     client=new CloudClient(config,{fetcher});
-    if (!client.session?.access_token) throw Error('请先通过“云端账号”登录；个人 Qoder 配置在连接设置中填写。');
+    if (!client.session?.access_token) throw Error('请先在连接设置中点击“账号”登录，再配置个人 Qoder。');
     if (client.session.expires_at < Date.now()/1000+60) await client.refresh();
     userId=client.session.user?.id;
     endpoint=client.config.url+'/functions/v1/icon-ai';
@@ -61,7 +61,7 @@ export async function requestAI(body, {transport,fetcher=globalThis.fetch.bind(g
 export function createAIWorkflow({state,getSpec,applySpec,setCandidates,persist,getMode}) {
   let busy=false,revision=0,operation='',phase='';
   const progress=(text)=>{phase=text;update();};
-  const recovery=error=>error.status===401?'请打开连接设置，重新登录工作台账号。':error.status===403?'当前账号没有 AI 权限，请联系空间管理员。':error.status===429?'请求过于频繁，请稍后手动重试。':error.code==='connection_uncertain'?'':error.status>=500?'请先检查连接设置和服务状态，再手动重试；已有候选已保留。':'已有候选保留，请检查提示后重试。';
+  const recovery=error=>error.code==='qoder_invalid_json'?'已有候选已保留。':error.status===401?'请打开连接设置，重新登录工作台账号。':error.status===403?'当前账号没有 AI 权限，请联系空间管理员。':error.status===429?'请求过于频繁，请稍后手动重试。':error.code==='connection_uncertain'?'':error.status>=500?'请先检查连接设置和服务状态，再手动重试；已有候选已保留。':'已有候选保留，请检查提示后重试。';
   const referencesKey=()=>JSON.stringify(state.references.map(r=>({name:r.name,markup:r.markup})));
   const signature=()=>JSON.stringify({references:referencesKey(),spec:getSpec()});
   const message=(text,error=false)=>{$('ai-status').textContent=text;$('ai-status').dataset.error=String(error);};
@@ -86,7 +86,7 @@ export function createAIWorkflow({state,getSpec,applySpec,setCandidates,persist,
     try {await action();} catch(error) {message(error.message+' '+recovery(error),true);} finally {busy=false;operation='';phase='';update();}
   }
   async function provider(){
-    if($('ai-transport').value==='local'){$('ai-provider-summary').textContent='使用本地服务；模型与费用以本地配置为准。';return;}
+    if($('ai-transport').value==='local'){$('ai-provider-summary').textContent='本地服务 · 按本地配置计费';return;}
     progress('核对云端配置');
     const status=await requestAI({operation:'credentials',action:'status'},{transport:'cloud'});
     $('ai-provider-summary').textContent=status.configured?'使用个人 Qoder · '+status.model+'；额度计入你的账号。':'使用团队接口；额度计入团队配置的服务。';
@@ -103,7 +103,7 @@ export function createAIWorkflow({state,getSpec,applySpec,setCandidates,persist,
     applySpec(spec);
     state.aiSpec={definition:spec,references:referencesKey(),confirmed:false,model:result.model};
     persist();
-    message('规范已读取。请检查右侧图形结构、颜色、留白与风格说明，再确认。');
+    message('规范已读取。请核对图形结构、颜色和留白，再确认规范。');
   });
   const confirm=()=>{
     if (busy) return;
@@ -133,13 +133,13 @@ export function createAIWorkflow({state,getSpec,applySpec,setCandidates,persist,
   });
   $('ai-transport').value=loopback()?'local':'cloud';
   $('ai-transport').querySelector('[value="local"]').disabled=!loopback();
-  $('ai-provider-summary').textContent=loopback()?'使用本地服务；模型与费用以本地配置为准。':'云端配置将在请求前核对。';
+  $('ai-provider-summary').textContent=loopback()?'本地服务 · 按本地配置计费':'云端服务 · 请求前核对配置';
   $('ai-read').onclick=read;$('ai-confirm').onclick=confirm;
   $('ai-account').onclick=()=>{window.location.hash='account-settings';window.dispatchEvent(new Event('hashchange'));};
   for (const id of ['ai-render-mode','stroke','color','linecap','linejoin','ai-padding','ai-style-notes','ai-canvas-width','ai-canvas-height']) $(id).addEventListener('input',()=>{revision++;try{state.aiCanvas=normalizeCanvas({width:+$('ai-canvas-width').value,height:+$('ai-canvas-height').value});const dims=canvasDimensions(state.aiCanvas);$('target-viewbox-display').textContent=`${dims.width} × ${dims.height}`;$('pixel-width').textContent=Number((state.stroke*24/Math.max(dims.width,dims.height)).toFixed(2));$('stroke').max=Math.min(dims.width,dims.height)/2;$('ai-padding').max=Math.min(dims.width,dims.height)/2;}catch{}state.aiPadding=+$('ai-padding').value;state.aiStyleNotes=$('ai-style-notes').value;update();persist();if(state.aiSpec)message('规范已修改，请重新确认；现有候选保留生成时的规范。');});
   $('prompt').addEventListener('input',()=>{revision++;state.promptDraft=$('prompt').value;persist();});
   window.addEventListener('iconlab:mode',()=>revision++);
-  $('ai-transport').onchange=()=>{$('ai-provider-summary').textContent=$('ai-transport').value==='local'?'使用本地服务；模型与费用以本地配置为准。':'云端配置将在请求前核对。';message('接口已切换。个人 Qoder 配置仅用于云端连接。');};
+  $('ai-transport').onchange=()=>{$('ai-provider-summary').textContent=$('ai-transport').value==='local'?'本地服务 · 按本地配置计费':'云端服务 · 请求前核对配置';message('接口已切换。个人 Qoder 配置仅用于云端连接。');};
   initPersonalQoderUI({request:requestAI});
   update();
   if(state.aiSpec){

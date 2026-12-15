@@ -506,10 +506,28 @@ test('premature idle, EOF, deltas-only, missing JSON and unknown stop reasons fa
   });
 });
 
-test('strict JSON object output rejects arrays, scalars, Markdown, refusal and malformed/truncated JSON', async t => {
+test('Qoder accepts a BOM or a single complete JSON fence without spending a repair', async t => {
+  const json = JSON.stringify(batch, null, 2);
+  for (const [name, text] of [
+    ['bare object with BOM', '\uFEFF' + json],
+    ['JSON fence', '```json\n' + json + '\n```'],
+    ['unlabelled fence', ' \n```\n' + json + '\n```\n\t'],
+    ['case, CRLF and BOM', '\uFEFF```JSON \r\n\uFEFF' + json + '\r\n  ```']
+  ]) await t.test(name, async () => {
+    const fake = cloud({ stream: () => streamResponse(frame(agentMessage(text)) + frame(idle()), { widths: [1, 3] }) });
+    const result = await handleAIRequest(body(), createAIProvider(providerEnv, fake));
+    assertValidatedBatch(result);
+    assert.deepEqual(routes(fake), successRoutes);
+    assertCloudCalls(fake);
+  });
+});
+
+test('strict JSON object output rejects arrays, scalars, prose, ambiguous fences and malformed JSON', async t => {
+  const fenced = '```json\n' + JSON.stringify(icon) + '\n```';
   const invalid = [
     '[]', '[{"name":"line"}]', 'null', 'true', '42', '"string"',
-    '```json\n' + JSON.stringify(icon) + '\n```',
+    'Here is the result: ' + fenced, fenced + '\ntrailing prose', fenced + '\n' + fenced,
+    fenced.replace('json', 'js'), fenced.slice(0, -3), '```json\n[]\n```',
     'Here is the result: ' + JSON.stringify(icon), JSON.stringify(icon) + ' trailing prose',
     '{"name":"line",', '{"name":"line",}', '{"name":"a"}{"name":"b"}',
     `I cannot comply. Private upstream detail ${config.key}`
@@ -524,6 +542,60 @@ test('strict JSON object output rejects arrays, scalars, Markdown, refusal and m
   const fake = cloud({ stream: () => streamResponse(frame(agentMessage(` \n${JSON.stringify(icon)}\t `)) + frame(idle())) });
   assert.deepEqual(await createQoderCaller(config, { fetcher: fake.fetcher })(messages()), icon);
   assertCloudCalls(fake);
+});
+
+test('a completed but malformed Qoder response shares the one schema repair for both operations', async t => {
+  const malformed = frame(agentMessage('Private upstream detail ' + config.key + ' {"invalid":')) + frame(idle());
+  for (const operation of ['analyze', 'generate']) {
+    const valid = operation === 'analyze' ? { spec } : batch;
+    const bad = operation === 'analyze' ? { spec: { ...spec, color: 'red' } } : { icons: [icon, icon, icon] };
+    const invalidSchema = frame(agentMessage('```json\n' + JSON.stringify(bad) + '\n```')) + frame(idle());
+    for (const [name, first, second, expectedCode] of [
+      ['repair succeeds', malformed, completed(valid), null],
+      ['invalid format twice', malformed, malformed, 'qoder_invalid_json'],
+      ['invalid schema after invalid JSON', malformed, invalidSchema, operation === 'analyze' ? 'model_invalid_spec' : 'model_invalid_icon'],
+      ['invalid JSON after invalid schema', invalidSchema, malformed, 'qoder_invalid_json']
+    ]) await t.test(operation + ': ' + name, async st => {
+      const log = warnings(st);
+      let calls = 0;
+      const fake = cloud({ stream: () => streamResponse(++calls === 1 ? first : second) });
+      const pending = handleAIRequest(body(operation), createAIProvider(providerEnv, fake));
+      if (expectedCode) {
+        await assert.rejects(pending, error => {
+          assert.equal(error.code, expectedCode);
+          assert.match(error.message, /一次修复/);
+          return safeError(502, [config.key, 'Private upstream detail'])(error);
+        });
+      } else if (operation === 'analyze') assert.deepEqual((await pending).spec, spec);
+      else assertValidatedBatch(await pending);
+      assert.deepEqual(routes(fake), [...successRoutes, ...successRoutes]);
+      const [original, repair] = eventCalls(fake).map(call => call.body.events);
+      assert.deepEqual(repair[1], original[1]);
+      assert.deepEqual(repair[0].content.slice(0, original[0].content.length), original[0].content);
+      assert.match(userText(repair[0]), /唯一一次修复/);
+      if (first === malformed) assert.match(repair[0].content.at(-1).text, /JSON.*Markdown/);
+      noLeak({ repair, log }, [config.key, 'Private upstream detail']);
+      assertCloudCalls(fake);
+    });
+  }
+});
+
+test('non-output and incomplete Qoder failures never trigger paid correction', async t => {
+  const partial = frame(agentMessage('{"icons":'));
+  for (const [name, stream, code] of [
+    ['missing message', () => streamResponse(frame(idle())), 'qoder_protocol_error'],
+    ['blank message', () => streamResponse(frame(agentMessage('  ')) + frame(idle())), 'qoder_protocol_error'],
+    ['EOF', () => streamResponse(partial), 'qoder_incomplete'],
+    ['truncation', () => streamResponse(partial + frame(idle('max_tokens'))), 'qoder_incomplete'],
+    ['tool', () => streamResponse(frame({ type: 'agent.tool_use' })), 'qoder_unexpected_tool'],
+    ['HTTP error', () => new Response(null, { status: 429 }), 'qoder_rate_limited'],
+    ['network error', () => { throw Error(config.key); }, 'qoder_network_error']
+  ]) await t.test(name, async () => {
+    const fake = cloud({ stream });
+    await assert.rejects(handleAIRequest(body(), createAIProvider(providerEnv, fake)), error => error.code === code);
+    assert.deepEqual(routes(fake), failureRoutes);
+    assertCloudCalls(fake);
+  });
 });
 
 test('generated JSON content is limited to 65536 characters, not UTF-8 bytes', async t => {
@@ -710,11 +782,11 @@ test('retrying session.error can continue; exhausted or terminal errors cannot b
   });
 });
 
-test('failure cancels once, reads Session, and archives only confirmed idle', async t => {
+test('interrupted stream cancels once, reads Session, and archives only confirmed idle', async t => {
   for (const currentStatus of ['idle', 'running', 'waiting']) await t.test(currentStatus, async st => {
     const logged = warnings(st);
     const fake = cloud({
-      stream: () => streamResponse(frame(agentMessage('not JSON')) + frame(idle())),
+      stream: () => streamResponse(frame(agentMessage('interrupted'))),
       override: call => route(call) === 'GET /sessions/sess_test' ? Response.json(session({ status: currentStatus })) : undefined
     });
     await assert.rejects(createQoderCaller(config, { fetcher: fake.fetcher })(messages()), safeError(502));

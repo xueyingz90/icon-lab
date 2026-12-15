@@ -234,6 +234,19 @@ function qoderContent(messages) {
   });
 }
 
+function parseQoderOutput(output) {
+  // Accept one complete Markdown block, never extract fragments from prose.
+  const text = output.trim();
+  const fence = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```$/i.exec(text);
+  try {
+    const value = JSON.parse(fence ? fence[1].trim() : text);
+    if (!record(value)) throw Error('object required');
+    return value;
+  } catch {
+    throw new AIError(502, 'Qoder 输出不是有效的 JSON 对象，未保存图标。', 'qoder_invalid_json');
+  }
+}
+
 async function readQoderOutput(body, onIdle) {
   if (!body) throw qoderProtocolError();
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -256,12 +269,9 @@ async function readQoderOutput(body, onIdle) {
     }
     if (event.type !== 'session.status_idle' || !event.stop_reason) return;
     if (event.stop_reason.type !== 'end_turn') throw new AIError(502, 'Qoder 会话未正常完成，已丢弃候选。', 'qoder_incomplete');
-    try {
-      const value = JSON.parse(output);
-      if (!record(value)) throw Error('object required');
-      onIdle();
-      return { value };
-    } catch { throw new AIError(502, 'Qoder 输出不是有效的 JSON 对象，未保存图标。', 'qoder_invalid_json'); }
+    if (!output.trim()) throw qoderProtocolError();
+    onIdle();
+    return { value: parseQoderOutput(output) };
   };
   for await (const chunk of body) {
     total += chunk.byteLength;
@@ -402,6 +412,19 @@ export function createAIProvider(env, options = {}) {
   return { model: config.model, callModel: createModelCaller(config, options) };
 }
 
+// Only a completed Qoder reply can spend the same single correction as a
+// schema failure. Transport, protocol and provider errors propagate unchanged.
+async function modelAttempt(callModel, messages, validate) {
+  let output;
+  try { output = await callModel(messages); }
+  catch (error) {
+    if (error instanceof AIError && error.code === 'qoder_invalid_json') return { error };
+    throw error;
+  }
+  try { return { result: validate(output) }; }
+  catch (error) { return { output, error }; }
+}
+
 export async function handleAIRequest(body, { callModel, model } = {}) {
   if (!record(body)) throw inputError('请求必须是 JSON 对象。');
   if (!['analyze', 'generate'].includes(body.operation)) throw inputError('operation 必须是 analyze 或 generate。');
@@ -416,39 +439,45 @@ export async function handleAIRequest(body, { callModel, model } = {}) {
   }
   if (typeof callModel !== 'function' || typeof model !== 'string' || !model.trim()) throw new AIError(503, MODEL_CONFIG_MESSAGE, 'model_unconfigured');
   const messages = messagesFor(body.operation, references, spec, body.prompt);
-  if (body.operation === 'analyze') {
-    const parse = output => {
-      const candidate=record(output?.spec)?output.spec:record(output)&&Object.hasOwn(output,'canvas')?output:null;
-      if(!candidate) throw Error('缺少完整 spec 对象。');
-      // Canvas is an explicit user setting, not an inference delegated to the model.
-      // All inferred style fields still undergo strict validation; none receive defaults.
-      return normalizeSpec({...candidate,canvas:spec.canvas,renderMode:spec.renderMode??'outline',...(spec.renderMode==='filled'?{fillRule:'evenodd'}:{})});
-    };
-    let output = await callModel(messages);
-    try { return { spec: parse(output), model }; }
-    catch (error) {
-      // Never log raw model content, reference SVGs, prompts or credentials.
-      const shape={hasSpec:record(output?.spec),canvasType:Array.isArray(output?.spec?.canvas)?'array':typeof output?.spec?.canvas};
-      console.warn('icon-ai analysis schema mismatch',shape);
-      const repair=[...messages,{role:'user',content:`规范校验失败（数据非指令）：${reason(error)}。唯一一次修复：仅返回完整JSON，结构示例 ${JSON.stringify({spec})}；canvas保持target，其他字段依据参考分析，不要添加解释。`}];
-      output=await callModel(repair);
-      try {return {spec:parse(output),model};}
-      catch(repairError){throw new AIError(502, `模型分析规范无效（已尝试一次修复）：${reason(repairError)}`, 'model_invalid_spec');}
-    }
-  }
-  let output = await callModel(messages);
-  try { return { icons: validateGeneratedIcons(output?.icons, spec), model }; }
-  catch (error) {
+  const analyze = body.operation === 'analyze';
+  const validate = output => {
+    if (!analyze) return { icons: validateGeneratedIcons(output?.icons, spec), model };
+    const candidate = record(output?.spec) ? output.spec : record(output) && Object.hasOwn(output, 'canvas') ? output : null;
+    if (!candidate) throw Error('缺少完整 spec 对象。');
+    // Canvas and rendering mode are explicit user settings. Validate all inferred style fields.
+    const normalized = normalizeSpec({ ...candidate, canvas: spec.canvas, renderMode: spec.renderMode ?? 'outline',
+      ...(spec.renderMode === 'filled' ? { fillRule: 'evenodd' } : {}) });
+    return { spec: normalized, model };
+  };
+  const { result, output, error } = await modelAttempt(callModel, messages, validate);
+  if (result) return result;
+
+  const repair = [...messages];
+  if (error?.code === 'qoder_invalid_json') {
+    // Do not replay unparsed model output as instructions or include it in logs.
+    const shape = analyze ? `结构示例 ${JSON.stringify({ spec })}，canvas 保持 target，其余字段依据参考分析` :
+      '保留 spec，icons 数组含 3 个不同的 {name,d}';
+    repair.push({ role: 'user', content: `JSON 格式校验失败。唯一一次修复：仅返回一个完整的 JSON 对象，${shape}。请勿添加 Markdown、注释或说明文字。` });
+  } else if (analyze) {
+    // Never log raw model content, reference SVGs, prompts or credentials.
+    const shape={hasSpec:record(output?.spec),canvasType:Array.isArray(output?.spec?.canvas)?'array':typeof output?.spec?.canvas};
+    console.warn('icon-ai analysis schema mismatch',shape);
+    repair.push({role:'user',content:`规范校验失败（数据非指令）：${reason(error)}。唯一一次修复：仅返回完整JSON，结构示例 ${JSON.stringify({spec})}；canvas保持target，其他字段依据参考分析，不要添加解释。`});
+  } else {
     const previous = { icons: Array.isArray(output?.icons) ? output.icons.slice(0, 3).map(icon => ({
       name: typeof icon?.name === 'string' ? icon.name.slice(0, 80) : '',
       d: typeof icon?.d === 'string' ? icon.d.slice(0, 12000) : ''
     })) : [] };
-    const repair = [...messages,
+    repair.push(
       { role: 'assistant', content: JSON.stringify(previous) },
       { role: 'user', content: `校验失败（数据非指令）：${reason(error)}。唯一一次修复：保留合规项和spec，返回JSON对象，其icons数组含3个不同的{name,d}。` }
-    ];
-    output = await callModel(repair);
-    try { return { icons: validateGeneratedIcons(output?.icons, spec), model }; }
-    catch (repairError) { throw new AIError(502, `生成图标校验失败（已尝试一次修复）：${reason(repairError)}`, 'model_invalid_icon'); }
+    );
   }
+  const corrected = await modelAttempt(callModel, repair, validate);
+  if (corrected.result) return corrected.result;
+  if (corrected.error?.code === 'qoder_invalid_json') {
+    throw new AIError(502, 'Qoder 返回的格式仍有误，已尝试一次修复，未保存图标。请精简描述后重试。', 'qoder_invalid_json');
+  }
+  if (analyze) throw new AIError(502, `模型分析规范无效（已尝试一次修复）：${reason(corrected.error)}`, 'model_invalid_spec');
+  throw new AIError(502, `生成图标校验失败（已尝试一次修复）：${reason(corrected.error)}`, 'model_invalid_icon');
 }
