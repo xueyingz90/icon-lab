@@ -5,7 +5,7 @@ import {iconToCubics,resampleIcon,buildPlan,allocOutputs,interpPolar,serialize,S
 import {canonicalD} from './vendor/morphicons/dom.js';
 import {svgToIcon} from './vendor/morphicons/adapters.js';
 import {generatedSVG,normalizeSpec,validateGeneratedIcon,normalizeCanvas,canvasDimensions} from './ai-core.js?v=20261215-compact-1';
-import {createAIWorkflow} from './ai-workflow.js?v=20261215-compact-1';
+import {createAIWorkflow,targetCanvas,candidateForCanvas} from './ai-workflow.js?v=20261216-square-1';
 const $=id=>document.getElementById(id), NS='http://www.w3.org/2000/svg', STORE='iconflow-v1';
 const icons={
  search:{name:'搜索',d:'M10.5 3.5a7 7 0 1 0 0 14a7 7 0 1 0 0-14 M15.5 15.5L21 21'},
@@ -62,7 +62,10 @@ function sanitize(markup){
 function seedReferences(){if(state.references.length)return;state.references=['search','star','settings'].map(key=>({...sanitize(svg(icons[key].d)),name:icons[key].name,example:true}));}
 function renderReferences(){const container=$('references');container.replaceChildren();state.references.forEach((r,i)=>{const card=document.createElement('div');card.className='ref-item';card.innerHTML=r.markup;const name=document.createElement('small');name.textContent=r.name;card.append(name);const remove=document.createElement('button');remove.textContent='×';remove.setAttribute('aria-label',`移除${r.name}`);remove.onclick=()=>{state.references.splice(i,1);renderReferences();analyze(false);aiWorkflow?.invalidate();save();};card.append(remove);container.append(card);});$('reference-count').textContent=`${state.references.length} 个样本`;}
 function syncCanvasFields(){
- const dims=canvasDimensions(state.aiCanvas??24);
+ const dims=canvasDimensions(targetCanvas(state.aiCanvas??24,state.aiSquare));
+ $('square-canvas').checked=state.aiSquare;
+ $('canvas-height-field').hidden=$('canvas-times').hidden=state.aiSquare;
+ $('canvas-edge-label').textContent=state.aiSquare?'边长':'宽';
  $('ai-canvas-width').value=dims.width;$('ai-canvas-height').value=dims.height;
  $('target-viewbox-display').textContent=`${dims.width} × ${dims.height}`;$('pixel-width').textContent=Number((state.stroke*24/Math.max(dims.width,dims.height)).toFixed(2));
  $('stroke').max=Math.min(dims.width,dims.height)/2;
@@ -72,13 +75,13 @@ function useReferenceCanvas(){
  const boxes=[...new Set(state.references.map(r=>r.vb.slice(2).join('x')))];
  if(boxes.length!==1){toast('参考尺寸不同，请手动指定生成目标宽高。');return;}
  const [width,height]=state.references[0].vb.slice(2);
- try{state.aiCanvas=normalizeCanvas({width,height});syncCanvasFields();$('ai-canvas-width').dispatchEvent(new Event('input'));}catch(e){toast(e.message);}
+ try{state.aiCanvas=targetCanvas({width,height},state.aiSquare);syncCanvasFields();$('ai-canvas-width').dispatchEvent(new Event('input'));}catch(e){toast(e.message);}
 }
 function analyze(apply=true){const refs=state.references;const values=k=>[...new Set(refs.flatMap(r=>r[k]||[]))];const widths=values('widths').filter(x=>Number.isFinite(Number(x))&&Number(x)>0);const caps=values('caps'),joins=values('joins'),conflict=widths.length>1||caps.length>1||joins.length>1;
  $('analysis-summary').textContent=refs.length?`${refs.length} 个样本 · ${conflict?'规范存在差异':'已读取显式参数'}`:'尚未上传参考';
  if(refs.length){const boxes=[...new Set(refs.map(r=>r.vb.slice(2).join(' × ')))];$('viewbox-display').textContent=boxes.join(' / ');}
  else $('viewbox-display').textContent='待上传';
- if(refs.length&&(apply||state.aiCanvas===undefined)){const sizes=[...new Set(refs.map(r=>r.vb.slice(2).join('x')))];if(sizes.length===1){try{state.aiCanvas=normalizeCanvas(refs[0].vb.slice(2));syncCanvasFields();}catch{}}}
+ if(refs.length&&(apply||state.aiCanvas===undefined)){const sizes=[...new Set(refs.map(r=>r.vb.slice(2).join('x')))];if(sizes.length===1){try{state.aiCanvas=targetCanvas(refs[0].vb.slice(2),state.aiSquare);syncCanvasFields();}catch{}}}
  const standard=refs.every(r=>r.vb[0]===0&&r.vb[1]===0&&r.vb[2]===24&&r.vb[3]===24);
  if(apply&&!conflict){if(widths.length===1&&+widths[0]>=.5&&+widths[0]<=Math.min(...Object.values(canvasDimensions(state.aiCanvas??24)))/2)state.stroke=+widths[0];if(caps.length===1&&['round','butt','square'].includes(caps[0]))state.cap=caps[0];if(joins.length===1&&['round','miter','bevel'].includes(joins[0]))state.join=joins[0];syncFields();renderPreview();}
  if(apply&&!standard)toast('已读取参考画布；生成目标宽高可在右侧调整。');
@@ -107,24 +110,26 @@ const demoCases={
 function iconSVG(icon,size){if(icon.aiMeta)return generatedSVG(icon,size);size??=24;return icon.fill?`<svg xmlns="${NS}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="${icon.color||state.color}" fill-rule="evenodd"><path d="${icon.d}"/></svg>`:svg(icon.d,size).replace(`stroke="${moduleColor()}"`,`stroke="${icon.color||state.color}"`).replace(`stroke-width="${state.stroke}"`,`stroke-width="${icon.stroke??state.stroke}"`);}
 function renderGenerationContext(){
  const ai=!!currentIcon.aiMeta;
- $('canvas-hint').textContent=ai?'AI 候选':'示例预览';
+ const padded=ai&&state.aiSquare&&typeof state.aiCandidates[state.aiCandidateIndex]?.spec.canvas==='object';
+ $('canvas-hint').textContent=padded?'等比居中 · 正方形':ai?'AI 候选':'示例预览';
  $('generation-context-title').textContent=ai?'生成记录与规范':'示例说明';
- $('generation-context-note').textContent=ai?'当前候选保留生成时的规范。右侧目标参数修改后，需重新确认并生成；不会直接改变已有 AI 候选。':'当前候选来自内置预设，与左侧参考无生成关系。参考素材保留；要生成新图标，请读取并确认当前参考规范。';
+ $('generation-context-note').textContent=ai?'勾选正方形后，矩形候选会沿短边补透明留白，保存和导出使用当前画布。边长设置用于下次生成。':'当前候选来自内置预设，与左侧参考无生成关系。参考素材保留；要生成新图标，请读取并确认当前参考规范。';
  $('candidate-source').textContent=ai?`AI · ${variants.length} 个结果 · 点击对比，保存所选`:'内置演示 · 非 AI 结果';
 
 }
-function adaptIconSpec(){const filled=(state.aiRenderMode??'outline')==='filled';for(const id of ['stroke','linecap','linejoin'])$(id).closest('.field').hidden=filled;$('analysis-summary').textContent=currentIcon.aiMeta?'AI 候选保留生成时规范；修改目标需重新生成':demoCases[state.selected]?'预置案例 · 参数可调整':'参考参数与目标参数请人工确认';}
+function adaptIconSpec(){const filled=(state.aiRenderMode??'outline')==='filled';for(const id of ['stroke','linecap','linejoin'])$(id).closest('.field').hidden=filled;$('analysis-summary').textContent=currentIcon.aiMeta?'当前画布用于保存和导出。生成参数用于下次生成。':demoCases[state.selected]?'预置案例 · 参数可调整':'参考参数与目标参数请人工确认';}
 function startDemo(){stop();state.color='#252833';state.stroke=2;state.cap=state.join='round';seedReferences();state.selected='model';state.promptDraft=demoCases.model.name;state.from='favoriteOff';state.to='favoriteOn';state.statePair=['favoriteOff','favoriteOn'];state.stateEffect='bounce';state.stateDuration=.48;state.bounceStrength=.16;$('state-effect').value='bounce';$('state-duration').value=.48;$('bounce-strength').value=.16;$('loop').checked=false;$('code-view').hidden=true;document.querySelector('.icon-stage').hidden=false;$('preview-tab').classList.add('active');$('code-tab').classList.remove('active');syncFields();mode('generate');analyze(false);aiWorkflow?.invalidate();toast('已载入内置演示，参考素材与已保存资产保留。当前候选不是 AI 结果。');}
 function showDemo(key,applyDefaults=true){const demo=demoCases[key];state.selected=key;if(applyDefaults){if(demo.fill)state.color=demo.color;else state.color='#252833';state.stroke=2;state.cap=state.join='round';}syncFields();variants=demo.variants.map(([label,d])=>({name:demo.name,label,d,fill:!!demo.fill}));$('candidates').replaceChildren();variants.forEach((v,i)=>{const b=document.createElement('button');b.className='candidate'+(i===0?' active':'');b.innerHTML=iconSVG(v)+`<small>${v.label}</small>`;b.onclick=()=>{currentIcon={...v};document.querySelectorAll('.candidate').forEach(n=>n.classList.remove('active'));b.classList.add('active');renderPreview();};$('candidates').append(b);});currentIcon={...variants[0]};$('prompt').value=demo.name;renderPreview();save();}
 function showAICandidates(items,index=0){
- const checked=items.map(icon=>({...validateGeneratedIcon(icon,icon.spec),aiMeta:icon.aiMeta}));
+ const originals=items.map(icon=>({...validateGeneratedIcon(icon,icon.spec),aiMeta:icon.aiMeta}));
+ const checked=originals.map(icon=>candidateForCanvas(icon,state.aiSquare));
  const selected=Number.isInteger(index)&&index>=0&&index<checked.length?index:0;
- state.aiCandidates=checked;state.aiCandidateIndex=selected;state.selected='ai-generated';variants=checked;currentIcon=checked[selected];
+ state.aiCandidates=originals;state.aiCandidateIndex=selected;state.selected='ai-generated';variants=checked;currentIcon=checked[selected];
  $('candidates').replaceChildren();
  checked.forEach((icon,i)=>{const button=document.createElement('button');button.className='candidate'+(i===selected?' active':'');button.setAttribute('aria-pressed',String(i===selected));button.setAttribute('aria-label',`选择方案 ${i+1}：${icon.name}`);button.innerHTML=generatedSVG(icon);const label=document.createElement('small');label.textContent=`方案 ${i+1} · ${icon.name}`;button.append(label);button.onclick=()=>{currentIcon=icon;state.aiCandidateIndex=i;for(const other of $('candidates').children){other.classList.toggle('active',other===button);other.setAttribute('aria-pressed',String(other===button));}renderPreview();save();};$('candidates').append(button);});
  $('candidate-source').textContent=`AI · ${checked.length} 个结果 · 点击对比，保存所选`;renderPreview();
 }
-function showCandidates(key='search'){if(key==='ai-generated'){try{return showAICandidates(state.aiCandidates,state.aiCandidateIndex);}catch{state.aiCandidates=[];state.selected=key='search';}}$('candidate-source').textContent='内置演示 · 非 AI 结果';if(demoCases[key])return showDemo(key,false);const base=icons[key]||icons.search;variants=[{...base,d:base.d,label:'标准轮廓'},{...base,d:base.d,label:'紧凑轮廓'},{...base,d:base.d,label:'舒展轮廓'}].map((item,i)=>{if(i===0)return item;const scale=i===1?.88:1.06;return{...item,d:canonicalD(svgToIcon(`<svg xmlns="${NS}" viewBox="0 0 24 24" fill="none" stroke="black"><path d="${item.d}"/></svg>`)),scale};});
+function showCandidates(key='search'){if(key==='ai-generated'){try{return showAICandidates(state.aiCandidates,state.aiCandidateIndex);}catch{state.selected=key='search';}}$('candidate-source').textContent='内置演示 · 非 AI 结果';if(demoCases[key])return showDemo(key,false);const base=icons[key]||icons.search;variants=[{...base,d:base.d,label:'标准轮廓'},{...base,d:base.d,label:'紧凑轮廓'},{...base,d:base.d,label:'舒展轮廓'}].map((item,i)=>{if(i===0)return item;const scale=i===1?.88:1.06;return{...item,d:canonicalD(svgToIcon(`<svg xmlns="${NS}" viewBox="0 0 24 24" fill="none" stroke="black"><path d="${item.d}"/></svg>`)),scale};});
  // Apply a uniform geometric scale to all cubic coordinates, keeping stroke fixed.
  for(const v of variants)if(v.scale){const cubics=resampleIcon(v.d,80).map(p=>({pts:Float64Array.from(p.pts,x=>12+(x-12)*v.scale),closed:p.closed}));v.d=serialize(cubics.map(p=>p.pts),cubics.map(p=>p.closed));}
  $('candidates').replaceChildren();variants.forEach((v,i)=>{const button=document.createElement('button');button.className=`candidate${i===0?' active':''}`;button.innerHTML=svg(v.d)+`<small>${v.label}</small>`;button.onclick=()=>{currentIcon={...v,name:`${base.name} / ${v.label}`};document.querySelectorAll('.candidate').forEach(b=>b.classList.remove('active'));button.classList.add('active');renderPreview();};$('candidates').append(button);});currentIcon={...variants[0]};state.selected=key;renderPreview();}
@@ -249,7 +254,7 @@ function renderAssets(){const container=$('asset-grid');container.replaceChildre
  const title=document.createElement('h2');title.textContent='暂无本地项目素材';
  const note=document.createElement('p');note.textContent='保存的图标和动效会显示在这里。';
  const start=document.createElement('button');start.className='button';start.textContent='去生成图标';start.onclick=()=>mode('generate');
- empty.append(title,note,start);container.append(empty);return;}state.assets.forEach(item=>{const card=document.createElement('div');card.className='asset-card';card.innerHTML=item.type==='motion'?stateMarkup(item.from):iconSVG(item);const name=document.createElement('strong');name.textContent=item.name;const type=document.createElement('small');type.textContent=item.type==='motion'?'状态动画':'静态 SVG';const actions=document.createElement('div');actions.className='asset-actions';const open=document.createElement('button');open.className='text-button';open.textContent='编辑';open.onclick=()=>{Object.assign(state,{stroke:item.stroke,color:item.color,cap:item.cap,join:item.join});syncFields();if(item.type==='motion'){custom.savedFrom=item.from;custom.savedTo=item.to;state.from='savedFrom';state.to='savedTo';state.spring=item.spring;state.duration=item.duration;state.stateDuration=item.stateDuration||.48;state.bounceStrength=item.bounceStrength||.16;state.stateEffect=item.stateEffect||'bounce';$('state-effect').value=state.stateEffect;state.statePair=['savedFrom','savedTo'];if(item.motionMode==='morph')state.morphPair=['savedFrom','savedTo'];setupOptions();syncFields();mode(item.motionMode||'morph');}else{mode('generate');if(item.aiMeta){showAICandidates([item]);applyAISpec(item.spec);aiWorkflow.update();}else{currentIcon={name:item.name,d:item.d,fill:item.fill};renderPreview();}save();}};const del=document.createElement('button');del.className='text-button';del.textContent='移除';del.onclick=()=>{state.assets=state.assets.filter(a=>a.id!==item.id);renderAssets();save();};open.addEventListener('click',e=>e.stopPropagation());del.addEventListener('click',e=>e.stopPropagation());const preview=document.createElement('button');preview.className='asset-preview-trigger';preview.setAttribute('aria-label',`${item.type==='motion'?'播放':'查看'} ${item.name}`);const stage=document.createElement('span');stage.className='asset-inline-stage';while(card.firstChild)stage.append(card.firstChild);preview.append(stage);if(item.type==='motion'){attachInlineMotion(preview,stage,item);preview.title='点击图标，正反交替播放';}else{preview.disabled=true;}del.textContent='删除';actions.append(open,del);const more=document.createElement('details');more.className='asset-more';const trigger=document.createElement('summary');trigger.textContent='⋯';trigger.setAttribute('aria-label',`更多操作 ${item.name}`);trigger.title='更多操作';more.append(trigger,actions);more.addEventListener('toggle',()=>{if(more.open)document.querySelectorAll('.asset-more').forEach(other=>{if(other!==more)other.open=false;});});card.append(preview,name,type,more);container.append(card);});}
+ empty.append(title,note,start);container.append(empty);return;}state.assets.forEach(item=>{const card=document.createElement('div');card.className='asset-card';card.innerHTML=item.type==='motion'?stateMarkup(item.from):iconSVG(item);const name=document.createElement('strong');name.textContent=item.name;const type=document.createElement('small');type.textContent=item.type==='motion'?'状态动画':'静态 SVG';const actions=document.createElement('div');actions.className='asset-actions';const open=document.createElement('button');open.className='text-button';open.textContent='编辑';open.onclick=()=>{Object.assign(state,{stroke:item.stroke,color:item.color,cap:item.cap,join:item.join});syncFields();if(item.type==='motion'){custom.savedFrom=item.from;custom.savedTo=item.to;state.from='savedFrom';state.to='savedTo';state.spring=item.spring;state.duration=item.duration;state.stateDuration=item.stateDuration||.48;state.bounceStrength=item.bounceStrength||.16;state.stateEffect=item.stateEffect||'bounce';$('state-effect').value=state.stateEffect;state.statePair=['savedFrom','savedTo'];if(item.motionMode==='morph')state.morphPair=['savedFrom','savedTo'];setupOptions();syncFields();mode(item.motionMode||'morph');}else{mode('generate');if(item.aiMeta){showAICandidates([item]);applyAISpec(currentIcon.spec);aiWorkflow.update();}else{currentIcon={name:item.name,d:item.d,fill:item.fill};renderPreview();}save();}};const del=document.createElement('button');del.className='text-button';del.textContent='移除';del.onclick=()=>{state.assets=state.assets.filter(a=>a.id!==item.id);renderAssets();save();};open.addEventListener('click',e=>e.stopPropagation());del.addEventListener('click',e=>e.stopPropagation());const preview=document.createElement('button');preview.className='asset-preview-trigger';preview.setAttribute('aria-label',`${item.type==='motion'?'播放':'查看'} ${item.name}`);const stage=document.createElement('span');stage.className='asset-inline-stage';while(card.firstChild)stage.append(card.firstChild);preview.append(stage);if(item.type==='motion'){attachInlineMotion(preview,stage,item);preview.title='点击图标，正反交替播放';}else{preview.disabled=true;}del.textContent='删除';actions.append(open,del);const more=document.createElement('details');more.className='asset-more';const trigger=document.createElement('summary');trigger.textContent='⋯';trigger.setAttribute('aria-label',`更多操作 ${item.name}`);trigger.title='更多操作';more.append(trigger,actions);more.addEventListener('toggle',()=>{if(more.open)document.querySelectorAll('.asset-more').forEach(other=>{if(other!==more)other.open=false;});});card.append(preview,name,type,more);container.append(card);});}
 function assetFrames(item){
  const saved={...state},savedPlan=plan,savedOutputs=outputs,savedCurve=curve;let forward=[],backward=[];
  try{Object.assign(state,item);state.mode=item.motionMode||'morph';
@@ -388,10 +393,28 @@ for(const ref of state.references){try{const original=ref.original||ref.markup;O
 // Only known static icons survive reload; saved animations retain their custom endpoints.
 if(!state.morphDefaultVersion){state.morphPair=['heart','star'];state.morphDefaultVersion=1;if(state.mode==='morph')[state.from,state.to]=state.morphPair;}
 if(state.mode==='library')localStorage.setItem('iconlab.lastView','catalog');
-function applyAISpec(spec){const safe=normalizeSpec(spec);Object.assign(state,{aiCanvas:safe.canvas,aiRenderMode:safe.renderMode??'outline',stroke:safe.renderMode==='filled'?(state.stroke>=.5?state.stroke:2):safe.stroke,color:safe.color,cap:safe.cap,join:safe.join,aiPadding:safe.padding,aiStyleNotes:safe.styleNotes});syncCanvasFields();$('ai-padding').value=safe.padding;$('ai-style-notes').value=safe.styleNotes;syncFields();renderPreview();}
+function applyAISpec(spec){const safe=normalizeSpec(spec);Object.assign(state,{aiCanvas:targetCanvas(safe.canvas,state.aiSquare),aiRenderMode:safe.renderMode??'outline',stroke:safe.renderMode==='filled'?(state.stroke>=.5?state.stroke:2):safe.stroke,color:safe.color,cap:safe.cap,join:safe.join,aiPadding:safe.padding,aiStyleNotes:safe.styleNotes});syncCanvasFields();$('ai-padding').value=safe.padding;$('ai-style-notes').value=safe.styleNotes;syncFields();renderPreview();}
+// Older drafts have no aspect preference. Match their first square target
+// to the active rectangular candidate, without touching saved assets.
+if(state.aiSquare===undefined&&state.selected==='ai-generated'){
+ const draft=state.aiCandidates?.[state.aiCandidateIndex]?.spec?.canvas;
+ try{if(draft&&typeof normalizeCanvas(draft)!=='number')state.aiCanvas=targetCanvas(draft,true);}catch{}
+}
+state.aiSquare=state.aiSquare!==false;
+if(state.aiCanvas!==undefined)state.aiCanvas=targetCanvas(state.aiCanvas,state.aiSquare);
+$('square-canvas').onchange=()=>{
+ state.aiSquare=$('square-canvas').checked;
+ const source=state.selected==='ai-generated'&&state.aiCandidates?.[state.aiCandidateIndex];
+ if(source&&typeof normalizeCanvas(source.spec.canvas)!=='number'){
+  showAICandidates(state.aiCandidates,state.aiCandidateIndex);
+  state.aiCanvas=currentIcon.spec.canvas;
+ }else if(state.aiCanvas!==undefined)state.aiCanvas=targetCanvas(state.aiCanvas,state.aiSquare);
+ syncCanvasFields();
+ $('ai-canvas-width').dispatchEvent(new Event('input'));
+};
 syncCanvasFields();$('ai-canvas-reference').onclick=useReferenceCanvas;document.querySelectorAll('[data-canvas-size]').forEach(button=>button.onclick=()=>{state.aiCanvas=+button.dataset.canvasSize;syncCanvasFields();$('ai-canvas-width').dispatchEvent(new Event('input'));});$('ai-padding').value=state.aiPadding??1;$('ai-style-notes').value=state.aiStyleNotes||'';
 $('ai-render-mode').addEventListener('input',()=>{state.aiRenderMode=$('ai-render-mode').value;adaptIconSpec();save();});
-aiWorkflow=createAIWorkflow({state,getSpec:()=>({...($('ai-render-mode').value==='filled'?{renderMode:'filled'}:{}),canvas:normalizeCanvas({width:$('ai-canvas-width').value===''?NaN:+$('ai-canvas-width').value,height:$('ai-canvas-height').value===''?NaN:+$('ai-canvas-height').value}),stroke:$('stroke').value===''?NaN:+$('stroke').value,color:state.color,cap:state.cap,join:state.join,padding:$('ai-padding').value===''?NaN:+$('ai-padding').value,styleNotes:$('ai-style-notes').value}),applySpec:applyAISpec,setCandidates:showAICandidates,persist:save,getMode:()=>state.mode});
+aiWorkflow=createAIWorkflow({state,getSpec:()=>({...($('ai-render-mode').value==='filled'?{renderMode:'filled'}:{}),canvas:targetCanvas({width:+$('ai-canvas-width').value,height:state.aiSquare?+$('ai-canvas-width').value:+$('ai-canvas-height').value},state.aiSquare),stroke:$('stroke').value===''?NaN:+$('stroke').value,color:state.color,cap:state.cap,join:state.join,padding:$('ai-padding').value===''?NaN:+$('ai-padding').value,styleNotes:$('ai-style-notes').value}),applySpec:applyAISpec,setCandidates:showAICandidates,persist:save,getMode:()=>state.mode});
 if(!icons[state.from]&&!custom[state.from])state.from='menu';if(!icons[state.to]&&!custom[state.to])state.to='close';$('figma-help-open').onclick=()=>$('figma-help-dialog').showModal();$('figma-help-close').onclick=()=>$('figma-help-dialog').close();theme();seedReferences();syncFields();renderReferences();analyze(false);setupOptions();showCandidates(state.selected);$('prompt').value=state.promptDraft??(state.selected==='ai-generated'?currentIcon.aiMeta.prompt:'');mode(['generate','morph','state','assets'].includes(state.mode)?state.mode:'generate');
 loadFavoriteSamples();
 window.iconflow={sanitize,state,buildMotion,exportFrames,animatedSVG,lottieJSON,stop,
@@ -399,4 +422,4 @@ window.iconflow={sanitize,state,buildMotion,exportFrames,animatedSVG,lottieJSON,
  demoAssets:()=>Object.entries(icons).map(([key,item])=>({key,name:item.name,svg:`<svg xmlns="${NS}" viewBox="0 0 24 24" fill="none" stroke="#30343b" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${item.d}"/></svg>`})),
  useCatalogSVG:async(markup,name,target='from')=>{state.statePair=[state.from,state.to];mode('state');await upload([new File([markup],name+'.svg',{type:'image/svg+xml'})],target);}
 };
-import('./asset-library.js?v=20261215-studio-1').catch(e=>{console.error(e);toast('资产库加载失败，请刷新页面。原动效工作台仍可使用。');});
+import('./asset-library.js?v=20261216-square-1').catch(e=>{console.error(e);toast('资产库加载失败，请刷新页面。原动效工作台仍可使用。');});

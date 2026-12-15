@@ -2,10 +2,33 @@ import {initPersonalQoderUI} from './personal-qoder-ui.js?v=20261215-compact-1';
 import {CloudClient} from './cloud-client.js';
 import {cloudConfig} from './cloud-config.js';
 import {cleanSVG} from './catalog-core.js';
-import {normalizeSpec,validateGeneratedIcons,normalizeCanvas,canvasDimensions} from './ai-core.js?v=20261215-compact-1';
+import {normalizeSpec,validateGeneratedIcon,validateGeneratedIcons,normalizeCanvas,canvasDimensions} from './ai-core.js?v=20261215-compact-1';
 
 const $ = id => document.getElementById(id);
 const loopback = () => ['127.0.0.1','localhost','[::1]'].includes(window.location.hostname);
+
+export function targetCanvas(value,square){
+  const normalized=normalizeCanvas(value);
+  return square&&typeof normalized!=='number'?Math.max(normalized.width,normalized.height):normalized;
+}
+
+// Work on a validated copy only. The original candidates stay in project storage
+// so changing the canvas or restoring a backup never accumulates offsets.
+export function candidateForCanvas(source,square){
+  const {width,height}=canvasDimensions(source.spec.canvas);
+  if(!square||width===height)return source;
+  const side=Math.max(width,height),shift=[(side-width)/2,(side-height)/2];
+  // The validator accepts only absolute M/L/Q/C/Z. Every parameter is one
+  // component of an x/y pair, including both cubic control points.
+  let axis=0;
+  const d=source.d.match(/[MLCQZ]|[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi).map(token=>{
+    if(/^[MLCQZ]$/.test(token))return token;
+    const delta=shift[axis++%2];
+    return delta===0?token:String(+(Number(token)+delta).toFixed(9));
+  }).join(' ').replace(/([MLCQ]) /g,'$1');
+  const icon=validateGeneratedIcon({...source,d},{...source.spec,canvas:side});
+  return {...icon,aiMeta:source.aiMeta};
+}
 
 async function rasterize(svg) {
   const image = new Image();
@@ -99,7 +122,9 @@ export function createAIWorkflow({state,getSpec,applySpec,setCandidates,persist,
     progress('等待规范分析');
     const result=await requestAI({operation:'analyze',references,target},{transport:$('ai-transport').value});
     if (started!==revision || before!==signature() || getMode()!=='generate') throw Error('参考或规范已变化，已丢弃读取结果，请重新读取。');
-    progress('校验规范');const spec=normalizeSpec(result.spec);
+    progress('校验规范');
+    const analyzed=normalizeSpec(result.spec);
+    const spec=normalizeSpec({...analyzed,canvas:target.canvas});
     applySpec(spec);
     state.aiSpec={definition:spec,references:referencesKey(),confirmed:false,model:result.model};
     persist();
@@ -120,7 +145,7 @@ export function createAIWorkflow({state,getSpec,applySpec,setCandidates,persist,
     if (!state.aiSpec?.confirmed || state.aiSpec.signature!==signature()) throw Error('请先读取并确认当前规范。');
     const prompt=$('prompt').value.trim();
     if (!prompt || prompt.length>2000) throw Error('请填写 1–2000 字符的图标描述。');
-    const spec=normalizeSpec(state.aiSpec.definition),before=signature(),started=revision;
+    const spec=normalizeSpec(getSpec()),before=signature(),started=revision;
     await provider();progress('准备参考');message('正在生成 3 个候选并校验；无效结果最多修正一次；等待期间请勿重复提交…');
     const references=await prepareReferences(state.references);
     progress('等待生成服务');
@@ -136,7 +161,20 @@ export function createAIWorkflow({state,getSpec,applySpec,setCandidates,persist,
   $('ai-provider-summary').textContent=loopback()?'本地服务 · 按本地配置计费':'云端服务 · 请求前核对配置';
   $('ai-read').onclick=read;$('ai-confirm').onclick=confirm;
   $('ai-account').onclick=()=>{window.location.hash='account-settings';window.dispatchEvent(new Event('hashchange'));};
-  for (const id of ['ai-render-mode','stroke','color','linecap','linejoin','ai-padding','ai-style-notes','ai-canvas-width','ai-canvas-height']) $(id).addEventListener('input',()=>{revision++;try{state.aiCanvas=normalizeCanvas({width:+$('ai-canvas-width').value,height:+$('ai-canvas-height').value});const dims=canvasDimensions(state.aiCanvas);$('target-viewbox-display').textContent=`${dims.width} × ${dims.height}`;$('pixel-width').textContent=Number((state.stroke*24/Math.max(dims.width,dims.height)).toFixed(2));$('stroke').max=Math.min(dims.width,dims.height)/2;$('ai-padding').max=Math.min(dims.width,dims.height)/2;}catch{}state.aiPadding=+$('ai-padding').value;state.aiStyleNotes=$('ai-style-notes').value;update();persist();if(state.aiSpec)message('规范已修改，请重新确认；现有候选保留生成时的规范。');});
+  for (const id of ['ai-render-mode','stroke','color','linecap','linejoin','ai-padding','ai-style-notes','ai-canvas-width','ai-canvas-height']) $(id).addEventListener('input',()=>{
+    revision++;
+    if(state.aiSquare!==false)$('ai-canvas-height').value=$('ai-canvas-width').value;
+    try{
+      state.aiCanvas=normalizeCanvas({width:+$('ai-canvas-width').value,height:+$('ai-canvas-height').value});
+      const dims=canvasDimensions(state.aiCanvas);
+      $('target-viewbox-display').textContent=`${dims.width} × ${dims.height}`;
+      $('pixel-width').textContent=Number((state.stroke*24/Math.max(dims.width,dims.height)).toFixed(2));
+      $('stroke').max=$('ai-padding').max=Math.min(dims.width,dims.height)/2;
+    }catch{$('target-viewbox-display').textContent='尺寸无效';}
+    state.aiPadding=+$('ai-padding').value;state.aiStyleNotes=$('ai-style-notes').value;
+    update();persist();
+    if(state.aiSpec)message('规范已修改，请重新确认。当前图标保留原有图形比例。');
+  });
   $('prompt').addEventListener('input',()=>{revision++;state.promptDraft=$('prompt').value;persist();});
   window.addEventListener('iconlab:mode',()=>revision++);
   $('ai-transport').onchange=()=>{$('ai-provider-summary').textContent=$('ai-transport').value==='local'?'本地服务 · 按本地配置计费':'云端服务 · 请求前核对配置';message('接口已切换。个人 Qoder 配置仅用于云端连接。');};
